@@ -1,0 +1,14 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs (runtime data, not tracked)
+logs/
+*.jsonl
+
+# Sessions (runtime)
+sessions/
+
+# Editor
+.vscode/
+.idea/

@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════
+#  cw — Claude Workspace
+#  Multi-Claude tmux workspace with real-time sub-agent monitoring
+# ═══════════════════════════════════════════════════════════════════
+set -euo pipefail
+
+# ── Config ────────────────────────────────────────────────────────
+CW_DIR="$HOME/.cw"
+CW_CONFIG="$CW_DIR/config.json"
+CW_LOG_DIR="$CW_DIR/logs"
+CW_SESSION_DIR="$CW_DIR/sessions"
+AGENT_LOG="$CW_LOG_DIR/agents.jsonl"
+MONITOR_SCRIPT="$CW_DIR/monitor.sh"
+
+# ── Colors ────────────────────────────────────────────────────────
+R='\033[0m'       # Reset
+B='\033[1m'       # Bold
+DIM='\033[2m'     # Dim
+UL='\033[4m'      # Underline
+C1='\033[38;5;75m'   # Blue accent
+C2='\033[38;5;114m'  # Green accent
+C3='\033[38;5;216m'  # Peach accent
+C4='\033[38;5;183m'  # Purple accent
+C5='\033[38;5;210m'  # Red accent
+CW='\033[38;5;255m'  # White
+CG='\033[38;5;245m'  # Gray
+CB='\033[48;5;236m'  # Background dark
+
+# ── Safety ────────────────────────────────────────────────────────
+sanitize_name() {
+    # Strip anything that could be shell injection, keep alphanum + dash + underscore
+    echo "$1" | tr -cd '[:alnum:]._-' | head -c 64
+}
+
+safe_path() {
+    # Resolve and validate a path, prevent traversal
+    local resolved
+    resolved="$(cd "$1" 2>/dev/null && pwd)" || return 1
+    echo "$resolved"
+}
+
+# ── Dependencies ──────────────────────────────────────────────────
+check_deps() {
+    local missing=()
+    for cmd in tmux claude fzf gh jq; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo -e "${C5}${B}Dépendances manquantes :${R} ${missing[*]}"
+        echo -e "${CG}Installe avec : brew install ${missing[*]}${R}"
+        exit 1
+    fi
+}
+
+# ── Header ────────────────────────────────────────────────────────
+show_header() {
+    clear
+    echo ""
+    echo -e "  ${C1}${B}┌─────────────────────────────────────────┐${R}"
+    echo -e "  ${C1}${B}│${R}                                         ${C1}${B}│${R}"
+    echo -e "  ${C1}${B}│${R}   ${CW}${B}  C L A U D E   W O R K S P A C E  ${R}  ${C1}${B}│${R}"
+    echo -e "  ${C1}${B}│${R}                                         ${C1}${B}│${R}"
+    echo -e "  ${C1}${B}│${R}   ${CG}Multi-instance  ·  Agent monitor${R}     ${C1}${B}│${R}"
+    echo -e "  ${C1}${B}│${R}                                         ${C1}${B}│${R}"
+    echo -e "  ${C1}${B}└─────────────────────────────────────────┘${R}"
+    echo ""
+}
+
+# ── Project scanner ───────────────────────────────────────────────
+scan_local_projects() {
+    local scan_dirs
+    scan_dirs=$(jq -r '.scan_dirs[]' "$CW_CONFIG" 2>/dev/null | sed "s|^~|$HOME|")
+
+    while IFS= read -r dir; do
+        [[ -d "$dir" ]] || continue
+        for project in "$dir"/*/; do
+            [[ -d "$project" ]] || continue
+            local name
+            name=$(basename "$project")
+            # Detect project type
+            local ptype="dir"
+            [[ -d "$project/.git" ]] && ptype="git"
+            [[ -f "$project/package.json" ]] && ptype="node"
+            [[ -f "$project/Cargo.toml" ]] && ptype="rust"
+            [[ -f "$project/go.mod" ]] && ptype="go"
+            [[ -f "$project/requirements.txt" || -f "$project/pyproject.toml" ]] && ptype="python"
+
+            local icon="  "
+            case "$ptype" in
+                git)    icon="" ;;
+                node)   icon="" ;;
+                rust)   icon="" ;;
+                go)     icon="" ;;
+                python) icon="" ;;
+                *)      icon="" ;;
+            esac
+
+            # Get relative parent dir for display
+            local parent
+            parent=$(basename "$(dirname "$project")")
+            echo "$icon  $name  [$parent]|$project"
+        done
+    done <<< "$scan_dirs"
+}
+
+scan_github_repos() {
+    local accounts
+    accounts=$(jq -r '.github_accounts[]' "$CW_CONFIG" 2>/dev/null)
+
+    while IFS= read -r account; do
+        [[ -n "$account" ]] || continue
+        gh repo list "$account" --limit 30 --json name,description,isPrivate,updatedAt \
+            --template '{{range .}}{{if .isPrivate}}  {{else}}  {{end}}  {{.name}}  {{.description | truncate 40}}|{{.name}}{{"\n"}}{{end}}' 2>/dev/null || true
+    done <<< "$accounts"
+}
+
+# ── Project selection ─────────────────────────────────────────────
+select_project() {
+    echo -e "  ${C1}${B}Sélectionne ton projet${R}"
+    echo ""
+
+    local source
+    source=$(printf "  Projets locaux\n  Repos GitHub\n  Chemin custom" | \
+        fzf --ansi --height=8 --reverse \
+            --prompt="  Source > " \
+            --header="  Choisis la source du projet" \
+            --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+            --no-info)
+
+    local selected_path=""
+
+    case "$source" in
+        *"locaux"*)
+            local projects
+            projects=$(scan_local_projects)
+            if [[ -z "$projects" ]]; then
+                echo -e "  ${C5}Aucun projet trouvé dans les dossiers scannés${R}"
+                echo -e "  ${CG}Modifie ~/.cw/config.json pour ajouter des dossiers${R}"
+                exit 1
+            fi
+            local choice
+            choice=$(echo "$projects" | cut -d'|' -f1 | \
+                fzf --ansi --height=20 --reverse \
+                    --prompt="  Projet > " \
+                    --header="  Sélectionne un projet local" \
+                    --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+                    --preview='ls -la "$(echo {} | rev | cut -d"|" -f1 | rev)" 2>/dev/null | head -20' \
+                    --no-info)
+            # Extract the path from the matching line
+            selected_path=$(echo "$projects" | grep -F "$choice" | head -1 | cut -d'|' -f2 | xargs)
+            ;;
+        *"GitHub"*)
+            local repos
+            repos=$(scan_github_repos)
+            if [[ -z "$repos" ]]; then
+                echo -e "  ${C5}Aucun repo GitHub trouvé${R}"
+                exit 1
+            fi
+            local choice
+            choice=$(echo "$repos" | cut -d'|' -f1 | \
+                fzf --ansi --height=20 --reverse \
+                    --prompt="  Repo > " \
+                    --header="  Sélectionne un repo GitHub" \
+                    --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+                    --no-info)
+            local repo_name
+            repo_name=$(echo "$repos" | grep -F "$choice" | head -1 | cut -d'|' -f2 | xargs)
+
+            # Find or clone the repo
+            local clone_dir
+            clone_dir=$(jq -r '.clone_dir' "$CW_CONFIG" | sed "s|^~|$HOME|")
+            mkdir -p "$clone_dir"
+
+            if [[ -d "$clone_dir/$repo_name" ]]; then
+                selected_path="$clone_dir/$repo_name"
+                echo -e "  ${C2}Repo déjà cloné${R}"
+            else
+                echo -e "  ${C3}Clonage de ${B}$repo_name${R}${C3}...${R}"
+                # Try each account
+                local accounts
+                accounts=$(jq -r '.github_accounts[]' "$CW_CONFIG" 2>/dev/null)
+                local cloned=false
+                while IFS= read -r account; do
+                    if gh repo clone "$account/$repo_name" "$clone_dir/$repo_name" 2>/dev/null; then
+                        cloned=true
+                        break
+                    fi
+                done <<< "$accounts"
+                if [[ "$cloned" == "false" ]]; then
+                    echo -e "  ${C5}Erreur de clonage${R}"
+                    exit 1
+                fi
+                selected_path="$clone_dir/$repo_name"
+            fi
+            ;;
+        *"custom"*)
+            echo -ne "  ${C1}Chemin > ${R}"
+            read -r custom_path
+            custom_path="${custom_path/#\~/$HOME}"
+            if [[ ! -d "$custom_path" ]]; then
+                echo -e "  ${C5}Ce dossier n'existe pas${R}"
+                exit 1
+            fi
+            selected_path=$(safe_path "$custom_path") || { echo -e "  ${C5}Chemin invalide${R}"; exit 1; }
+            ;;
+    esac
+
+    # Remove trailing slash
+    selected_path="${selected_path%/}"
+    echo "$selected_path"
+}
+
+# ── Layout selection ──────────────────────────────────────────────
+select_layout() {
+    echo ""
+    local layout
+    layout=$(printf "1  Solo — Un Claude + Agent Monitor\n2  Duo  — Deux Claude côte à côte + Monitor\n3  Trio — Trois Claude + Monitor" | \
+        fzf --ansi --height=7 --reverse \
+            --prompt="  Layout > " \
+            --header="  Combien d'instances Claude ?" \
+            --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+            --no-info)
+    echo "${layout:0:1}"
+}
+
+# ── Name the workspace ────────────────────────────────────────────
+name_workspace() {
+    local project_name="$1"
+    echo -ne "  ${C1}Nom du workspace${R} ${CG}(Enter = $project_name)${R}${C1} > ${R}"
+    read -r ws_name
+    if [[ -z "$ws_name" ]]; then
+        ws_name="$project_name"
+    fi
+    sanitize_name "$ws_name"
+}
+
+# ── Clear agent log ──────────────────────────────────────────────
+reset_agent_log() {
+    mkdir -p "$CW_LOG_DIR"
+    : > "$AGENT_LOG"
+}
+
+# ── Build tmux workspace ─────────────────────────────────────────
+build_workspace() {
+    local session_name="$1"
+    local project_path="$2"
+    local layout_count="$3"
+    local monitor_h
+    monitor_h=$(jq -r '.monitor_height // 12' "$CW_CONFIG")
+
+    # Kill existing session with same name
+    tmux kill-session -t "$session_name" 2>/dev/null || true
+
+    # Reset agent log for fresh session
+    reset_agent_log
+
+    # Create session with first Claude pane
+    tmux new-session -d -s "$session_name" -c "$project_path" -x "$(tput cols)" -y "$(tput lines)"
+
+    # Name the first window
+    tmux rename-window -t "$session_name:0" "workspace"
+
+    case "$layout_count" in
+        1)
+            # ┌──────────────────────────┐
+            # │       Claude #1          │
+            # ├──────────────────────────┤
+            # │     Agent Monitor        │
+            # └──────────────────────────┘
+            tmux split-window -t "$session_name:0" -v -l "$monitor_h" -c "$project_path"
+            tmux send-keys -t "$session_name:0.1" "bash '$MONITOR_SCRIPT'" C-m
+            tmux send-keys -t "$session_name:0.0" "claude" C-m
+            tmux select-pane -t "$session_name:0.0" -T "Claude #1"
+            tmux select-pane -t "$session_name:0.1" -T "Monitor"
+            ;;
+        2)
+            # ┌─────────────┬────────────┐
+            # │  Claude #1  │ Claude #2  │
+            # ├─────────────┴────────────┤
+            # │      Agent Monitor       │
+            # └──────────────────────────┘
+            tmux split-window -t "$session_name:0" -v -l "$monitor_h" -c "$project_path"
+            tmux split-window -t "$session_name:0.0" -h -c "$project_path"
+            tmux send-keys -t "$session_name:0.2" "bash '$MONITOR_SCRIPT'" C-m
+            tmux send-keys -t "$session_name:0.0" "claude" C-m
+            tmux send-keys -t "$session_name:0.1" "claude" C-m
+            tmux select-pane -t "$session_name:0.0" -T "Claude #1"
+            tmux select-pane -t "$session_name:0.1" -T "Claude #2"
+            tmux select-pane -t "$session_name:0.2" -T "Monitor"
+            ;;
+        3)
+            # ┌──────────┬───────────────┐
+            # │Claude #1 │               │
+            # ├──────────┤   Claude #3   │
+            # │Claude #2 │               │
+            # ├──────────┴───────────────┤
+            # │      Agent Monitor       │
+            # └──────────────────────────┘
+            tmux split-window -t "$session_name:0" -v -l "$monitor_h" -c "$project_path"
+            tmux split-window -t "$session_name:0.0" -h -p 55 -c "$project_path"
+            tmux split-window -t "$session_name:0.0" -v -c "$project_path"
+            tmux send-keys -t "$session_name:0.3" "bash '$MONITOR_SCRIPT'" C-m
+            tmux send-keys -t "$session_name:0.0" "claude" C-m
+            tmux send-keys -t "$session_name:0.1" "claude" C-m
+            tmux send-keys -t "$session_name:0.2" "claude" C-m
+            tmux select-pane -t "$session_name:0.0" -T "Claude #1"
+            tmux select-pane -t "$session_name:0.1" -T "Claude #2"
+            tmux select-pane -t "$session_name:0.2" -T "Claude #3"
+            tmux select-pane -t "$session_name:0.3" -T "Monitor"
+            ;;
+    esac
+
+    # Apply tmux styling
+    apply_theme "$session_name"
+
+    # Save session metadata
+    local session_file="$CW_SESSION_DIR/${session_name}.json"
+    cat > "$session_file" <<SESSIONEOF
+{
+  "name": "$session_name",
+  "project": "$project_path",
+  "layout": $layout_count,
+  "created": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+SESSIONEOF
+
+    # Focus on first Claude pane
+    tmux select-pane -t "$session_name:0.0"
+}
+
+# ── Tmux theme ────────────────────────────────────────────────────
+apply_theme() {
+    local session="$1"
+
+    # Status bar
+    tmux set-option -t "$session" status on
+    tmux set-option -t "$session" status-position top
+    tmux set-option -t "$session" status-style "bg=#1a1a2e,fg=#8888aa"
+    tmux set-option -t "$session" status-left-length 40
+    tmux set-option -t "$session" status-right-length 60
+    tmux set-option -t "$session" status-left "#[fg=#75a9f0,bold]  CW #[fg=#555577]│ #[fg=#d0d0d0]#S "
+    tmux set-option -t "$session" status-right "#[fg=#555577]│ #[fg=#8888aa]%H:%M #[fg=#555577]│ #[fg=#72d4a0]#{pane_title} "
+
+    # Window style
+    tmux set-option -t "$session" window-status-format "#[fg=#555577] #I:#W "
+    tmux set-option -t "$session" window-status-current-format "#[fg=#75a9f0,bold] #I:#W "
+
+    # Pane borders
+    tmux set-option -t "$session" pane-border-style "fg=#2a2a4e"
+    tmux set-option -t "$session" pane-active-border-style "fg=#75a9f0"
+    tmux set-option -t "$session" pane-border-format " #{pane_title} "
+    tmux set-option -t "$session" pane-border-status top
+
+    # Misc
+    tmux set-option -t "$session" mouse on
+    tmux set-option -t "$session" mode-keys vi
+}
+
+# ── Resume existing session ───────────────────────────────────────
+resume_session() {
+    local sessions
+    sessions=$(tmux list-sessions -F "#{session_name}" 2>/dev/null | grep -v "^$" || true)
+    if [[ -z "$sessions" ]]; then
+        return 1
+    fi
+
+    local choice
+    choice=$(echo "$sessions" | \
+        fzf --ansi --height=10 --reverse \
+            --prompt="  Session > " \
+            --header="  Sessions actives — Entrée pour reprendre, Esc pour nouveau" \
+            --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+            --no-info 2>/dev/null) || return 1
+
+    tmux attach-session -t "$choice"
+    exit 0
+}
+
+# ── Quick mode (cw <path>) ────────────────────────────────────────
+quick_open() {
+    local target="$1"
+    target="${target/#\~/$HOME}"
+
+    if [[ ! -d "$target" ]]; then
+        echo -e "  ${C5}Dossier introuvable : $target${R}"
+        exit 1
+    fi
+
+    local project_path
+    project_path=$(safe_path "$target") || { echo -e "  ${C5}Chemin invalide${R}"; exit 1; }
+    local project_name
+    project_name=$(basename "$project_path")
+    local session_name
+    session_name=$(sanitize_name "$project_name")
+
+    reset_agent_log
+    build_workspace "$session_name" "$project_path" 1
+    tmux attach-session -t "$session_name"
+}
+
+# ── Help ──────────────────────────────────────────────────────────
+show_help() {
+    echo ""
+    echo -e "  ${C1}${B}cw${R} — Claude Workspace"
+    echo ""
+    echo -e "  ${B}Usage :${R}"
+    echo -e "    ${C2}cw${R}                    Menu interactif"
+    echo -e "    ${C2}cw ${CG}<chemin>${R}          Ouvrir directement un projet"
+    echo -e "    ${C2}cw resume${R}             Reprendre une session tmux"
+    echo -e "    ${C2}cw kill${R}               Fermer toutes les sessions"
+    echo -e "    ${C2}cw config${R}             Ouvrir la config"
+    echo -e "    ${C2}cw help${R}               Aide"
+    echo ""
+    echo -e "  ${B}Dans tmux :${R}"
+    echo -e "    ${CG}Ctrl+b puis flèches${R}   Naviguer entre panneaux"
+    echo -e "    ${CG}Ctrl+b puis z${R}          Zoom sur un panneau"
+    echo -e "    ${CG}Ctrl+b puis d${R}          Détacher la session"
+    echo -e "    ${CG}Ctrl+b puis [${R}          Scroll dans un panneau"
+    echo ""
+}
+
+# ── Kill all sessions ─────────────────────────────────────────────
+kill_all() {
+    echo -e "  ${C5}Fermeture de toutes les sessions tmux...${R}"
+    tmux kill-server 2>/dev/null || true
+    rm -f "$CW_SESSION_DIR"/*.json 2>/dev/null || true
+    echo -e "  ${C2}Done${R}"
+}
+
+# ── Main ──────────────────────────────────────────────────────────
+main() {
+    check_deps
+
+    # Handle subcommands
+    case "${1:-}" in
+        help|-h|--help)
+            show_help
+            exit 0
+            ;;
+        resume|r)
+            resume_session || { echo -e "  ${CG}Aucune session active${R}"; exit 0; }
+            ;;
+        kill|k)
+            kill_all
+            exit 0
+            ;;
+        config|c)
+            "${EDITOR:-nano}" "$CW_CONFIG"
+            exit 0
+            ;;
+        "")
+            # Interactive mode
+            ;;
+        *)
+            # Quick open with path
+            quick_open "$1"
+            exit 0
+            ;;
+    esac
+
+    # ── Interactive flow ──────────────────────────────────────────
+    show_header
+
+    # Check for existing sessions first
+    if tmux list-sessions &>/dev/null; then
+        echo -e "  ${C3}${B}Sessions actives détectées${R}"
+        local action
+        action=$(printf "  Nouveau workspace\n  Reprendre une session" | \
+            fzf --ansi --height=6 --reverse \
+                --prompt="  > " \
+                --color="fg:#d0d0d0,bg:#1a1a2e,hl:#75a9f0,fg+:#ffffff,bg+:#2a2a4e,hl+:#75a9f0,pointer:#75a9f0,prompt:#75a9f0,header:#666680" \
+                --no-info 2>/dev/null) || true
+        if [[ "$action" == *"Reprendre"* ]]; then
+            resume_session
+        fi
+        show_header
+    fi
+
+    # Step 1: Select project
+    local project_path
+    project_path=$(select_project)
+    local project_name
+    project_name=$(basename "$project_path")
+
+    show_header
+    echo -e "  ${C2}Projet :${R} ${B}$project_name${R}"
+
+    # Step 2: Select layout
+    local layout
+    layout=$(select_layout)
+
+    show_header
+    echo -e "  ${C2}Projet :${R} ${B}$project_name${R}"
+    echo -e "  ${C2}Layout :${R} ${B}${layout}x Claude${R}"
+
+    # Step 3: Name the workspace
+    echo ""
+    local ws_name
+    ws_name=$(name_workspace "$project_name")
+
+    echo ""
+    echo -e "  ${C1}${B}Lancement...${R}"
+    sleep 0.3
+
+    # Build and attach
+    build_workspace "$ws_name" "$project_path" "$layout"
+    tmux attach-session -t "$ws_name"
+}
+
+main "$@"

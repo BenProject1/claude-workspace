@@ -1,0 +1,12 @@
+{
+  "version": "1.0.0",
+  "scan_dirs": [
+    "~/Desktop",
+    "~/Projects"
+  ],
+  "clone_dir": "~/Projects",
+  "github_accounts": [],
+  "default_layout": 1,
+  "monitor_height": 12,
+  "theme": "default"
+}
